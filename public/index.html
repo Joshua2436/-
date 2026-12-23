@@ -810,6 +810,11 @@ html:not(.shared-view) #btnShuffle, html:not(.shared-view) #shuffleToast { displ
   #trip.waiting #tripStatus::before { display:none }
   #tripTools { top:calc(env(safe-area-inset-top,0px) + 10px); left:calc(env(safe-area-inset-left,0px) + 12px); }
   #tripViews { bottom:calc(env(safe-area-inset-bottom,0px) + 15px); }
+  /* Keep touch controls clear of the host badge on narrow viewports. */
+  @media (max-width:640px) {
+    #trip #tripViews, #photoBox #tripFromPhoto { bottom:calc(60px + env(safe-area-inset-bottom,0px)); }
+    .modal-backdrop .modal-panel { max-height:calc(100dvh - 128px); }
+  }
   @media (orientation:landscape) and (max-height:500px) {
     #tripTools { top:max(6px,env(safe-area-inset-top)); }
     #tripViews { bottom:max(8px,env(safe-area-inset-bottom)); }
@@ -934,14 +939,25 @@ html:not(.shared-view) #btnShuffle, html:not(.shared-view) #shuffleToast { displ
     const id = new URLSearchParams(location.search).get('s');
     if (id === null) return;
     if (!/^[0-9a-f]{32}$/.test(id)) throw new Error('missing');
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
-    try {
-      const response = await fetch('/api/cards/' + id, { signal: controller.signal });
-      if (response.status === 404) throw new Error('missing');
-      if (!response.ok) throw new Error('unavailable');
-      return await response.json();
-    } finally { clearTimeout(timer); }
+    // Retry a transient read once. Keep the full body budget for large albums.
+    const deadline = Date.now() + 30000;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      const timer = setTimeout(abort, deadline - Date.now());
+      const firstByte = attempt ? undefined : setTimeout(abort, 9000);
+      let response;
+      try {
+        response = await fetch('/api/cards/' + id, { signal: controller.signal });
+        clearTimeout(firstByte);
+        if (response.status === 404) throw new Error('missing');
+        if (!response.ok) throw new Error('unavailable');
+        return await response.json();
+      } catch (error) {
+        if (attempt || Date.now() >= deadline || (response && !response.ok && response.status < 500 && response.status !== 408)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 450));
+      } finally { clearTimeout(timer); clearTimeout(firstByte); }
+    }
   }
   const cardData = fetchCard().catch(unavailable);
   const watchdog = setTimeout(() => {
@@ -3564,13 +3580,15 @@ function useCanvas() {
 
 const quality = { scale: 1, sum: 0, n: 0, up: 0, lockUntil: 0 };
 function adaptQuality(rawMs) {
-  if (rawMs <= 0 || rawMs > 250 || document.hidden || elapsed < 3) return;
-  quality.sum += rawMs; quality.n++;
-  if (quality.n < 50) return;
+  if (rawMs <= 0 || document.hidden || elapsed < .35) return;
+  quality.sum += Math.min(250, rawMs);
+  quality.n++;
+  // React within a slow window, without treating a single hitch as sustained load.
+  if (quality.n < 50 && (quality.n < 5 || quality.sum < 600 || quality.sum / quality.n < 36)) return;
   const avg = quality.sum / quality.n, now = performance.now();
   quality.sum = 0; quality.n = 0;
   if (avg > 28 && quality.scale > .6) {            // below ~35 fps: render fewer pixels
-    quality.scale = Math.max(.6, quality.scale * .86); quality.up = 0; quality.lockUntil = now + 20000; fit();
+    quality.scale = Math.max(.6, quality.scale * (avg > 55 ? .70 : .86)); quality.up = 0; quality.lockUntil = now + 20000; fit();
   } else if (avg < 18.5 && quality.scale < 1 && now > quality.lockUntil) {  // comfortably at 60 fps: win sharpness back
     if (++quality.up >= 3) { quality.scale = Math.min(1, quality.scale * 1.08); quality.up = 0; fit(); }
   } else if (avg >= 18.5) quality.up = 0;
@@ -3605,7 +3623,12 @@ function fit() {
 function startRenderer() {
   return new Promise(resolve => {
     const renderer = rendererWorker;
-    let timer, active = true, drawing = false, latest;
+    let timer, active = true, drawing = false, latest, sentAt;
+    const submit = frame => {
+      sentAt = performance.now();
+      if (reducedMotion.matches) timer = setTimeout(fallback, 3000);
+      renderer.postMessage(frame);
+    };
     function fallback() {
       if (!active) return;
       active = false;
@@ -3622,8 +3645,8 @@ function startRenderer() {
       renderer.onmessage = ({data}) => {
         if (!active) return;
         if (data === 'fallback') return fallback();
+        clearTimeout(timer);
         if (data === 'ready') {
-          clearTimeout(timer);
           stage.dataset.renderer = 'webgl2';
           scene = {
             offscreen: true,
@@ -3631,14 +3654,16 @@ function startRenderer() {
               const {amount, scale, t, settleE, focusPt, pointer} = ORBIT;
               const frame = {time, camera, opening, width: scene.width, height: scene.height,
                 settings: SETTINGS, orbit: {amount, scale, t, settleE, focusPt, pointer}};
-              if (drawing) latest = frame;
-              else { drawing = true; renderer.postMessage(frame); }
+              if (drawing) {
+                if (performance.now() - sentAt > 3000 && !document.hidden) return fallback();
+                latest = frame;
+              } else { drawing = true; submit(frame); }
             },
           };
           fit();
           resolve();
         } else if (latest) {
-          renderer.postMessage(latest);
+          submit(latest);
           latest = null;
         } else drawing = false;
       };
@@ -4103,17 +4128,12 @@ let start;
 // --- Envelope Screen & Auto-Play Background Music ---
 (function initEnvelopeAndMusic() {
   const bgMusic = document.getElementById('bgMusic');
-  // The music is a separate file (music.mp3). It is fetched after the page has loaded, so opening the page stays fast.
+  // Buffer on opening intent. Idle envelopes do not need the full track.
   function ensureMusicSrc() {
     if (!bgMusic.getAttribute('src')) {
       bgMusic.preload = 'auto';
       bgMusic.src = bgMusic.dataset.src;
     }
-  }
-  const warmMusic = () => setTimeout(ensureMusicSrc, 600);
-  const saveData = navigator.connection && navigator.connection.saveData;
-  if (!saveData) {
-    if (document.readyState === 'complete') warmMusic(); else addEventListener('load', warmMusic, { once: true });
   }
   const musicPill = document.getElementById('musicPill');
   const btnMusicToggle = document.getElementById('btnMusicToggle');
@@ -4514,9 +4534,8 @@ let start;
   }
   // Switch only after sustained poor frame pacing. Keep rendering until a
   // frame can be decoded locally. Never fetch a movie on a healthy journey.
-  const compactScreen=matchMedia('(pointer:coarse)').matches||Math.min(innerWidth,innerHeight)<547;
   const filmVariant=()=>innerWidth<innerHeight?'winter-journey-mobile.mp4':'winter-journey.mp4';
-  let slowMs=0,slowCount=0,slowRuns=0,probeTried=false,returnEnd=0;
+  let slowMs=0,slowCount=0,slowRuns=0,probeTried=false,probeStarted=0,returnEnd=0;
   function filmPosition(){
     if(returning)return Math.max(clips.back,Math.min(46.06,46.1-(returnEnd-tripTime)));
     if(sceneMode===3)return clips.under+Math.min(7.3,Math.max(0,tripTime-13.69));
@@ -4525,37 +4544,29 @@ let start;
     return Math.min(tripTime,clips.hold);
   }
   function checkPace(ms){
-    if(!compactScreen||returning||landing||document.hidden||tripTime<1||!ms||ms>500)return;
+    if(returning||landing||document.hidden||!ms||(tripTime<1&&ms<120))return;
     if(probeTried){
       if(film.dataset.variant&&film.dataset.variant!==filmVariant()){
         clearFilm();probeTried=false;slowRuns=0;return;
       }
-      if(film.readyState>=2&&film.dataset.variant===filmVariant()&&!film.error){
+      if(film.dataset.variant===filmVariant()&&(film.readyState>=2||performance.now()-probeStarted>4000)){
         playFilm(filmPosition());
         return true;
       }
       return;
     }
-    slowMs+=ms;slowCount++;
-    if(slowMs<1050||slowCount<5)return;
-    slowRuns=slowMs/slowCount>55?slowRuns+1:0;
+    slowMs+=Math.min(500,ms);slowCount++;
+    if(slowMs<1000||slowCount<3)return;
+    const average=slowMs/slowCount;
+    slowRuns=average>55?slowRuns+1:0;
     slowMs=slowCount=0;
-    if(slowRuns<2)return;
+    if(slowRuns<2&&average<120)return;
     probeTried=true;
     if(!film.canPlayType('video/mp4; codecs="avc1.640028"'))return;
-    // Prebuffer once on low-end devices. A complete local Blob is seekable
-    // even on hosts that ignore range requests. Keep the current scene alive.
-    const variant=filmVariant(),request=filmDownload=new AbortController();
-    fetch(variant,{signal:request.signal}).then(r=>{
-      if(!r.ok)throw Error('Movie unavailable');
-      return r.blob();
-    }).then(data=>{
-      if(request.signal.aborted||!inTrip||!adventure||landing||returning)return;
-      if(variant!==filmVariant()){probeTried=false;slowRuns=0;return}
-      film.dataset.variant=variant;
-      filmBlob=URL.createObjectURL(data);
-      film.preload='auto';film.src=filmBlob;film.load();
-    }).catch(()=>{}).finally(()=>{if(filmDownload===request)filmDownload=null});
+    probeStarted=performance.now();
+    // The same media element can start from HTTP ranges before the full file arrives.
+    film.dataset.variant=filmVariant();
+    film.preload='auto';film.src=film.dataset.variant;film.load();
   }
   function advance(stamp){
     if(!inTrip||!adventure)return;
@@ -4563,7 +4574,9 @@ let start;
     tripTime+=Math.min(.094,frameMs/1000);
     lastTime=stamp;
     if(checkPace(frameMs))return;
-    if(adventure.draw(tripTime,tripTime>.85?frameMs:0)){land();return}
+    try {
+      if(adventure.draw(tripTime,tripTime>.85?frameMs:0)){land();return}
+    } catch { playFilm(filmPosition());return }
     controls();
     tripFrame=requestAnimationFrame(advance);
   }
@@ -4573,7 +4586,19 @@ let start;
     if(filmBlob)URL.revokeObjectURL(filmBlob);
     filmBlob='';delete film.dataset.variant;
   }
+  let filmTimer=0;
+  function watchBuffer(){
+    if(!inTrip||landing||adventure||film.hidden)return;
+    clearTimeout(filmTimer);
+    filmTimer=setTimeout(()=>{
+      if(!inTrip||landing||adventure||film.hidden)return;
+      if(returning){land();return}
+      caption.textContent='影片加载较慢，可轻触重播或返回圣诞树';
+      caption.hidden=false;replay.hidden=false;
+    },12000);
+  }
   function release(){
+    clearTimeout(filmTimer);
     if(filmDownload){filmDownload.abort();filmDownload=null}
     cancelAnimationFrame(tripFrame);
     if(adventure)adventure.dispose();
@@ -4610,6 +4635,7 @@ let start;
     release();
     const id=++filmEpoch;
     screen.hidden=true;film.hidden=false;
+    watchBuffer();
     filmCue=time>=clips.under?clips.under:time;
     caption.textContent='正在加载雪夜列车…';
     caption.hidden=film.readyState>=2;
@@ -4657,16 +4683,20 @@ let start;
       film.src=variant;
       film.load();
     }else if(film.readyState>=1)seek();
-    else {film.onloadedmetadata=seek;film.load()}
+    else {film.onloadedmetadata=seek;if(film.networkState!==film.NETWORK_LOADING)film.load()}
   }
+  film.onwaiting=watchBuffer;
   film.onplaying=()=>{
+    clearTimeout(filmTimer);
     if(inTrip&&!adventure){caption.hidden=true;watchFilm()}
   };
   film.onloadeddata=controls;
   film.onended=()=>{if(returning)land();else{replay.hidden=false;views.hidden=false}};
   film.ontimeupdate=()=>filmProgress(film.currentTime);
   film.onerror=()=>{
-    if(!inTrip||adventure)return;
+    clearTimeout(filmTimer);
+    if(!inTrip||adventure||landing)return;
+    if(returning){land();return}
     caption.textContent='暂时无法播放，轻触重播再试';
     caption.hidden=false;replay.hidden=false;
   };
@@ -4716,7 +4746,8 @@ let start;
       const previous=staged;staged=null;
       adventure=previous?.api||mod.build(screen,SETTINGS.dustColor,particles,canvas,elapsed*SETTINGS.rotationSpeed);
       const warming=adventure;
-      await (previous?.ready||warming.prime());
+      const warmed=await Promise.race([(previous?.ready||warming.prime()).then(()=>true),wait(8000)]);
+      if(!warmed)throw new Error('Journey warm-up timed out');
       if(seq!==ticket||adventure!==warming||landing)return;
       warming.resize();warming.orient(elapsed*SETTINGS.rotationSpeed);warming.draw(0);
       lastTime=0;
@@ -4724,6 +4755,7 @@ let start;
       revealTrip();
       tripFrame=requestAnimationFrame(advance);
     } catch(error) {
+      if(seq!==ticket||landing||!film.hidden)return;
       revealTrip();
       console.warn('Using the rendered journey',error);
       playFilm();
@@ -4789,7 +4821,10 @@ let start;
   entry.onclick=depart;
   afterPhoto.onclick=e=>{e.stopPropagation();depart()};
   back.onclick=returnToTree;
-  replay.onclick=()=>changeView(0);
+  replay.onclick=()=>{
+    if(!adventure&&!film.hidden&&!caption.hidden)clearFilm();
+    changeView(0);
+  };
   views.onclick=e=>{if(e.target.dataset.mode)changeView(+e.target.dataset.mode)};
   addEventListener('keydown',e=>{if(inTrip&&e.key==='Escape')returnToTree()});
   let resizeFrame=0;
