@@ -1,0 +1,14 @@
+{
+  "name": "xmas-tree-7c4f",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-15",
+  "workers_dev": true,
+  "assets": { "directory": "./public" },
+  "durable_objects": {
+    "bindings": [{ "name": "CARDS", "class_name": "ChristmasCard" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChristmasCard"] }],
+  "ratelimits": [
+    { "name": "UPLOADS", "namespace_id": "734251", "simple": { "limit": 10, "period": 60 } }
+  ]
+}

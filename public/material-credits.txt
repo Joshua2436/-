@@ -1,0 +1,17 @@
+Christmas Express · Railway materials
+
+Poly Haven, CC0 1.0
+https://polyhaven.com/license
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Stone Brick Wall 001 (Dimitrios Savva and Rico Cilliers)
+https://polyhaven.com/a/stone_brick_wall_001
+Snow 02
+https://polyhaven.com/a/snow_02
+Wood Table 001
+https://polyhaven.com/a/wood_table_001
+
+Only asset maps are included. The 1K source albedos were encoded as WebP.
+The companion nrg textures store tangent normal X and Y and linear roughness.
+The maps for snow and wood were reduced to 512 pixels.
+All models and lighting for the bridge and railway were built in code.

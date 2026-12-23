@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#070e16">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='31' fill='%23132640'/%3E%3Cpath fill='%23ffdfa1' d='M32 4L37 18H27ZM32 16L17 35H23L12 49H52L41 35H47ZM29 48H35V56H29Z'/%3E%3C/svg%3E">
+<title>雪夜列车 · 圣诞贺卡</title>
+<style>
+*{box-sizing:border-box}
+html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden}
+body{background:#070e16;color:#f9e8c9;font:14px/1.5 "Microsoft YaHei","PingFang SC",sans-serif}
+canvas{display:block;opacity:0;transition:opacity .48s}
+body.loaded canvas{opacity:1}
+#wait{position:fixed;inset:0;display:grid;place-content:center;gap:.8em;text-align:center;letter-spacing:.16em}
+#wait span{font:italic 24px Georgia;letter-spacing:.02em;color:#fbdeaa}
+[hidden]{display:none!important}
+nav{position:fixed;left:50%;transform:translateX(-50%);bottom:max(18px,env(safe-area-inset-bottom));display:flex;gap:3px;align-items:center;padding:4px;border:1px solid #ffe2a640;background:#07121bba;backdrop-filter:blur(14px);border-radius:32px;white-space:nowrap;transition:opacity .3s}
+nav.quiet:not(:hover):not(:focus-within){opacity:0}
+button,a{font:inherit;font-size:13px;letter-spacing:.06em;color:#fdf1db;border:0;border-radius:24px;text-decoration:none;padding:.72em 1.16em;cursor:pointer;background:transparent}
+button:hover,a:hover,button:focus-visible,a:focus-visible,button[aria-pressed=true]{background:#f9dfac;color:#241e17;outline:none}
+@media(max-width:470px){button,a{font-size:12px;padding:.77em .88em}}
+@media(max-width:380px){nav{gap:1px}button,a{padding:11px 7px;letter-spacing:0}}
+@media(max-width:320px){button,a{padding:11px 5px;font-size:11px}}
+@media(prefers-reduced-motion:reduce){canvas,nav{transition:none}}
+</style>
+</head>
+<body>
+<canvas aria-label="暖光列车沿着石拱高架桥驶过雪镇"></canvas>
+<div id="wait" role="status"><span>Christmas Express</span><div>正在点亮雪夜列车…</div></div>
+<nav aria-label="播放控制">
+  <button id="toggle" type="button" disabled>暂停</button>
+  <button id="restart" type="button" disabled>重播</button>
+  <button id="sound" aria-pressed="false" type="button">音乐</button>
+  <a id="route" href="?full=1">完整往返</a>
+  <a href="./">进入贺卡</a>
+</nav>
+<audio src="music.mp3" loop preload="none"></audio>
+<script type="module">
+const $=s=>document.querySelector(s),canvas=$('canvas'),nav=$('nav'),wait=$('#wait'),track=$('audio');
+const toggle=$('#toggle'),restart=$('#restart'),sound=$('#sound');
+const full=new URLSearchParams(location.search).get('full')==='1';
+const begin=full?0:10.3,end=full?32:31.75;
+if(full){
+  document.title='从水晶球到雪夜小镇 · 往返预览';
+  canvas.setAttribute('aria-label','从球内的圣诞树连续飞出窗外，跟随列车过桥，再回到球内');
+  $('#route').textContent='只看过桥';$('#route').href='?full=0';
+}
+let returning=false,finished=false,music=false;
+let api,t=begin,last=0,id=0,timer;
+let active=!matchMedia('(prefers-reduced-motion:reduce)').matches;
+function reveal(){
+  nav.classList.remove('quiet');clearTimeout(timer);
+  if(active&&api)timer=setTimeout(()=>nav.classList.add('quiet'),2150);
+}
+function stop(){
+  finished=true;active=false;
+  track.pause();toggle.textContent='再看一次';reveal();
+}
+function draw(now){
+  const ms=last?Math.max(0,now-last):0;
+  last=now;t+=Math.min(.094,ms/1000);
+  if(api.draw(t,ms))return stop();
+  if(t>=end&&!returning){
+    if(!full)return stop();
+    api.flyBack(t);returning=true;
+  }
+  id=requestAnimationFrame(draw);
+}
+function sync(){
+  if(!music||!active){track.pause();return}
+  const t0=t;
+  track.currentTime=track.duration?t0%track.duration:t0;
+  track.play().catch(()=>{if(active&&music){music=false;sound.setAttribute('aria-pressed','false');sound.textContent='音乐不可用'}});
+}
+function play(on,restart=false){
+  active=on;last=0;cancelAnimationFrame(id);
+  if(restart||(active&&finished)){
+    t=begin;returning=finished=false;api.view(0,0);api.draw(t);
+  }
+  toggle.textContent=active?'暂停':'播放';
+  if(active)id=requestAnimationFrame(draw);
+  sync();reveal();
+}
+function failed(){
+  active=false;track.pause();cancelAnimationFrame(id);document.body.classList.remove('loaded');
+  toggle.disabled=restart.disabled=true;wait.hidden=false;
+  wait.lastElementChild.textContent='当前设备无法启动三维预览，可进入贺卡观看兼容版本。';reveal()
+}
+toggle.onclick=()=>play(!active);
+restart.onclick=()=>play(true,true);
+sound.onclick=()=>{
+  music=!music;sound.setAttribute('aria-pressed',String(music));
+  if(music&&!active&&api)play(true);
+  else sync();
+};
+addEventListener('resize',()=>{if(api){api.resize();if(!active)api.draw(t)}});
+document.addEventListener('visibilitychange',()=>{last=0;if(document.hidden)track.pause();else sync()});
+addEventListener('pointermove',reveal);addEventListener('pointerdown',reveal);
+addEventListener('keydown',e=>{if(e.code==='Space'&&e.target===document.body&&api){e.preventDefault();play(!active)}});
+canvas.addEventListener('webglcontextlost',failed);
+try{
+  const module=await import('./journey.js');
+  api=module.build(canvas,[.49,.67,.88],null);
+  await api.prime(t);api.draw(t);
+  toggle.disabled=restart.disabled=false;wait.hidden=true;
+  document.body.classList.add('loaded');play(active);
+}catch(e){console.error(e);failed()}
+</script>
+</body>
+</html>
