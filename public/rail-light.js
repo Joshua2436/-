@@ -4,9 +4,11 @@ const url=name=>new URL(name,import.meta.url);
 async function readImage(file){
   const bitmap=new Image();bitmap.src=url(file);await bitmap.decode();return bitmap;
 }
-const packed=await Promise.all(['masonry','powder','oak'].map(async name=>
-  Promise.all(['albedo','nrg'].map(kind=>readImage(name+'-'+kind+'.webp')))));
-const grid=new Uint8Array(await (await fetch(url('bridge-light.bin'))).arrayBuffer());
+const [packed,grid]=await Promise.all([
+  Promise.all(['masonry','powder','oak'].map(name=>
+    Promise.all(['albedo','nrg'].map(kind=>readImage(name+'-'+kind+'.webp'))))),
+  fetch(url('bridge-light.bin')).then(r=>r.arrayBuffer()).then(buffer=>new Uint8Array(buffer))
+]);
 if(grid.length!==72*56*52*4)throw Error('Incomplete viaduct probes');
 
 const vertex=`

@@ -905,6 +905,13 @@ html:not(.shared-view) #btnShuffle, html:not(.shared-view) #shuffleToast { displ
     requested = true;
     cover.classList.add('opening');
     hint.textContent = '正在拆信…';
+    // Buffer the local track on intent, without starting playback ahead of the scene.
+    const music = document.getElementById('bgMusic');
+    const query = new URLSearchParams(location.search);
+    if (music && !music.hasAttribute('src') && !query.has('s') && !query.has('c')) {
+      music.preload = 'auto';
+      music.src = music.dataset.src;
+    }
     reveal();
   }
   function reveal() {
@@ -1178,7 +1185,7 @@ function seededRandom(seed) {
   };
 }
 
-function makeTree(count, lowerCount = 0, upperCount = 0) {
+async function makeTree(count, lowerCount = 0, upperCount = 0, pause) {
   const random = seededRandom(181224);
   const total = count + lowerCount + upperCount;
   const data = new Float32Array(total * 10);
@@ -1196,6 +1203,7 @@ function makeTree(count, lowerCount = 0, upperCount = 0) {
   }
 
   for (let index = 0; index < total; index++) {
+    if (pause && index && index % 8192 === 0) await pause();
     const canopyFill = index >= count;
     const upperFill = index >= count + lowerCount;
     const onBranch = !canopyFill && random() < .82;
@@ -1257,9 +1265,13 @@ function makeTree(count, lowerCount = 0, upperCount = 0) {
     if (lamp) kind = glint ? 2 : 1;
     if (mist) kind = 3;
     if (festive) kind = lightType < .933 ? 4 : 5;
-    data.set([x, y, z, fromX, fromY, fromZ,
-      mist ? 11 + size * 8.3 : festive ? 1.60 + size * .88 : size * (upperFill ? .93 : 1),
-      mist ? .025 + .080 * luminance : festive ? .52 + .43 * seed : luminance, seed, kind], index * 10);
+    // Avoid one temporary array per needle. Keep the ten-float GPU layout.
+    const offset = index * 10;
+    data[offset] = x; data[offset+1] = y; data[offset+2] = z;
+    data[offset+3] = fromX; data[offset+4] = fromY; data[offset+5] = fromZ;
+    data[offset+6] = mist ? 11 + size * 8.3 : festive ? 1.60 + size * .88 : size * (upperFill ? .93 : 1);
+    data[offset+7] = mist ? .025 + .080 * luminance : festive ? .52 + .43 * seed : luminance;
+    data[offset+8] = seed; data[offset+9] = kind;
   }
   return data;
 }
@@ -1277,6 +1289,40 @@ function makeRings(count) {
     data.set([theta, radii[ring] + band, ring, 0.79 + Math.pow(random(), 2.1) * 1.62, random()], index * 5);
   }
   return data;
+}
+
+// Reuse the same seeded builders in both paths. Blob workers can be blocked by CSP.
+async function preparePoints() {
+  const counts = [SETTINGS.treeParticles, SETTINGS.lowerCanopyParticles, SETTINGS.upperCanopyParticles];
+  if (window.Worker && URL.createObjectURL) {
+    let worker, url, timeout;
+    try {
+      const code = [
+        "'use strict';",
+        'const { TAU, TREE_HEIGHT, TREE_RADIUS, TREE_TAPER } = ' +
+          JSON.stringify({ TAU, TREE_HEIGHT, TREE_RADIUS, TREE_TAPER }) + ';',
+        seededRandom, makeTree, makeRings,
+        'onmessage = async ({data}) => {',
+        '  const particles = await makeTree(...data.counts), rings = makeRings(data.ground);',
+        '  postMessage({particles, rings}, [particles.buffer, rings.buffer]);',
+        '};'
+      ].join('\n');
+      url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      worker = new Worker(url);
+      return await new Promise((resolve, reject) => {
+        timeout = setTimeout(reject, 4000);
+        worker.onerror = event => { event.preventDefault(); reject(); };
+        worker.onmessage = event => resolve(event.data);
+        worker.postMessage({ counts, ground: SETTINGS.groundParticles });
+      });
+    } catch { /* Fall through to incremental generation. */ }
+    finally {
+      clearTimeout(timeout);
+      worker?.terminate();
+      if (url) URL.revokeObjectURL(url);
+    }
+  }
+  return { particles: await makeTree(...counts, yieldToUI), rings: makeRings(SETTINGS.groundParticles) };
 }
 
 function makeGarlandMesh() {
@@ -1854,7 +1900,7 @@ function createCanvasScene(canvas, particles, rings) {
   return { resize, draw };
 }
 
-function createArcticBackdrop(canvas) {
+async function createArcticBackdrop(canvas) {
   const ctx = canvas.getContext('2d', { alpha: false });
   const width = 1600;
   const height = 900;
@@ -2066,6 +2112,7 @@ function createArcticBackdrop(canvas) {
   const skyHeight = 382;
   const reflectionTop = 613;
   const reflectionHeight = height - reflectionTop;
+  await yieldToUI();
   const mask = layer(reflectionHeight, (surface) => {
     surface.fillStyle = 'rgba(255,255,255,.47)';
     surface.fillRect(0, 0, width, reflectionHeight);
@@ -2109,7 +2156,7 @@ function createArcticBackdrop(canvas) {
   function array(values) { return 'float[9](' + values.map(number).join(',') + ')'; }
   function rgb(values) { return 'vec3(' + values.map(value => number(value / 255)).join(',') + ')'; }
 
-  function gpuSky() {
+  async function gpuSky() {
     const bitmap = document.createElement('canvas');
     bitmap.width = 664;
     bitmap.height = Math.round(bitmap.width * 9 / 16);
@@ -2243,14 +2290,12 @@ function createArcticBackdrop(canvas) {
         const shader = gl.createShader(index ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
         gl.shaderSource(shader, source);
         gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
         return shader;
       });
       const result = gl.createProgram();
       for (const shader of shaders) gl.attachShader(result, shader);
       gl.linkProgram(result);
       for (const shader of shaders) gl.deleteShader(shader);
-      if (!gl.getProgramParameter(result, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(result));
       return result;
     }
 
@@ -2264,7 +2309,20 @@ function createArcticBackdrop(canvas) {
       return image;
     }
 
+    // Submit both programs before querying link status. On cold GPUs a synchronous
+    // shader status read can otherwise stall the envelope for an entire compile.
+    const parallel = gl.getExtension('KHR_parallel_shader_compile');
     const passes = [program(skyFragment), program(composite)];
+    const deadline = performance.now() + 5000;
+    if (parallel) {
+      while (!passes.every(p => gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR))) {
+        if (gl.isContextLost() || performance.now() > deadline) throw new Error('Aurora not ready');
+        await new Promise(resolve => setTimeout(resolve, 12));
+      }
+    } else await yieldToUI();
+    for (const p of passes) {
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    }
     const time = gl.getUniformLocation(passes[0], 'uTime');
     const textureHeight = Math.ceil(bitmap.height * skyHeight / height);
     const skyTexture = texture();
@@ -2386,7 +2444,7 @@ function createArcticBackdrop(canvas) {
   }
 
   let live;
-  try { live = gpuSky(); } catch { live = null; }
+  try { live = await gpuSky(); } catch { live = null; }
   let fallback;
   return {
     draw(time) {
@@ -3334,7 +3392,7 @@ function createOrbit(drawStar) {
   };
 }
 
-function createOverlay(canvas, options = {}) {
+async function createOverlay(canvas, options = {}) {
   const context = canvas.getContext('2d', { alpha: true });
   const width = 1600;
   const height = 900;
@@ -3342,9 +3400,12 @@ function createOverlay(canvas, options = {}) {
   const titleAt = options.titleAt ?? 4.82;
   const fullTurn = Math.PI * 2;
   const drawBaubles = createVintageBaubles();
+  await yieldToUI();
   const drawDecor = createChristmasDecor();
+  await yieldToUI();
   const drawStar = createRadiantStar();
   const drawGreeting = createGreeting();
+  await yieldToUI();
   const orbit = createOrbit(drawStar);
 
   const random = seededRandom(48151);
@@ -3396,8 +3457,10 @@ function createOverlay(canvas, options = {}) {
   snowContext.fillRect(0, 0, 64, 64);
 
   function drawSnow(time) {
+    const { left, right } = visibleSnow;
     context.fillStyle = '#d7ebf9';
     for (const star of distantStars) {
+      if (star.x < left || star.x > right) continue;
       context.globalAlpha = star.light * (0.76 + 0.24 * Math.sin(time * star.speed + star.phase));
       context.beginPath();
       context.arc(star.x, star.y, star.radius, 0, fullTurn);
@@ -3406,6 +3469,7 @@ function createOverlay(canvas, options = {}) {
 
     for (const flake of snow) {
       const x = (flake.x + time * flake.drift + Math.sin(flake.phase + time * flake.frequency) * flake.sway + width) % (width + 40);
+      if (x < left || x > right) continue;
       const y = (flake.y + time * flake.speed) % (height + 40) - 20;
       const alpha = flake.light * (0.78 + 0.22 * Math.sin(time * 0.86 + flake.phase));
       const radius = flake.radius;
@@ -3466,13 +3530,24 @@ const arctic = document.querySelector('#arctic');
 let canvas = document.querySelector('#scene');
 const qa = new URLSearchParams(location.search).get('qa');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const visibleSnow = { left: -16, right: 1616 };
+// Fetch the renderer in parallel with point generation. A load error before
+// the points arrive must still leave their buffers available for Canvas.
+function loadRenderer() {
+  if (qa === 'canvas' || !canvas.transferControlToOffscreen || !window.Worker) return null;
+  try {
+    const worker = new Worker('tree.js');
+    worker.onerror = () => { worker.terminate(); rendererWorker = null; };
+    return worker;
+  } catch { return null; }
+}
+let rendererWorker = loadRenderer();
+const pointsReady = preparePoints();
 await yieldToUI();
-const particles = makeTree(SETTINGS.treeParticles, SETTINGS.lowerCanopyParticles, SETTINGS.upperCanopyParticles);
-const rings = makeRings(SETTINGS.groundParticles);
+const skyReady = createArcticBackdrop(arctic);
 await yieldToUI();
-const backdrop = createArcticBackdrop(arctic);
-await yieldToUI();
-const drawOverlay = createOverlay(accents, { titleAt: SETTINGS.phases.title, snowCount: 229, titleY: 839 });
+const overlayReady = createOverlay(accents, { titleAt: SETTINGS.phases.title, snowCount: 229, titleY: 839 });
+const { particles, rings } = await pointsReady;
 let scene;
 let elapsed = 0;
 let lastStamp;
@@ -3502,6 +3577,11 @@ function adaptQuality(rawMs) {
 }
 function fit() {
   const box = canvas.getBoundingClientRect();
+  // The portrait stage clips both sides. Keep a generous margin for crystals.
+  const clip = stage.getBoundingClientRect();
+  const scale = 1600 / Math.max(1, box.width);
+  visibleSnow.left = (clip.left - box.left) * scale - 16;
+  visibleSnow.right = (clip.right - box.left) * scale + 16;
   const cap = matchMedia('(pointer: coarse)').matches ? SETTINGS.maxRenderHeight : 1440;
   const ratio = Math.min(devicePixelRatio || 1, 2, cap / Math.max(1, box.height)) * quality.scale;
   const height = Math.max(2, Math.round(box.height * ratio));
@@ -3524,7 +3604,8 @@ function fit() {
 // Keep WebGL startup off the UI thread. The existing 2D renderer also works without OffscreenCanvas.
 function startRenderer() {
   return new Promise(resolve => {
-    let renderer, timer, active = true, drawing = false, latest;
+    const renderer = rendererWorker;
+    let timer, active = true, drawing = false, latest;
     function fallback() {
       if (!active) return;
       active = false;
@@ -3535,9 +3616,8 @@ function startRenderer() {
       if (!frozen) paint(elapsed);
       resolve();
     }
-    if (qa === 'canvas' || !canvas.transferControlToOffscreen || !window.Worker) return fallback();
+    if (!renderer) return fallback();
     try {
-      renderer = new Worker('tree.js');
       renderer.onerror = fallback;
       renderer.onmessage = ({data}) => {
         if (!active) return;
@@ -3570,7 +3650,7 @@ function startRenderer() {
     } catch { fallback(); }
   });
 }
-await startRenderer();
+const [backdrop, drawOverlay] = await Promise.all([skyReady, overlayReady, startRenderer()]);
 
 function paint(time) {
   orbitStep(time);
@@ -4337,6 +4417,9 @@ let start;
   const MAX = 12, btn = $('btnOrbit'), lbl = btn.querySelector('.lbl'), overlay = $('cardOverlay');
   function setOn(on) {
     O.target = on ? 1 : 0;
+    // Start the same import during orbit expansion, only after explicit intent.
+    const net = navigator.connection;
+    if (on && !document.documentElement.classList.contains('shared-view') && journeyEnabled && !inTrip && !net?.saveData && !/2g/.test(net?.effectiveType)) prepareTrip();
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-pressed', String(on));
     if (lbl) lbl.textContent = on ? ' 收起星环' : ' 星环';
