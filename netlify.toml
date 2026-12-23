@@ -1,0 +1,7 @@
+[build]
+  publish = "public"
+  command = "cd netlify && npm ci --ignore-scripts --no-audit --no-fund && node prepare.mjs"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
